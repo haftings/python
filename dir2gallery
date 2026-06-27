@@ -1,6 +1,11 @@
 #! /usr/bin/env python3
 
-'''Recursively convert a directory of images and/or videos to a simple HTML gallery'''
+'''Recursively convert a directory of images and/or videos to a simple HTML gallery
+
+Work well for simple sets of plots, photographs, or scanned documents.
+
+PDFs are note currently supported.
+'''
 
 # TODO Video icon on video thumbnails
 # TODO Ensure that thumbs for /path/to previews show up in thumbs for /path/to/dir and so on
@@ -87,7 +92,7 @@ HTML = '''<!doctype html>
                 ID('overlay').classList.remove('enabled')
                 ID('overlay_img').src = ''
                 ID('overlay_vid').src = ''
-                console.log('here')
+                document.title = ID('name').innerText
                 ID('close').classList.remove('enabled')
                 for (const i of CLASS('open')) i.classList.remove('open')
             }}
@@ -120,6 +125,7 @@ HTML = '''<!doctype html>
                 }} else if (e.key == 'Escape') close_overlay()
             }})
             window.addEventListener('load', () => {{
+                document.title = ID('name').innerText
                 ID('overlay').addEventListener('click', close_overlay)
                 ID('overlay_img').addEventListener('click', (e) => {{
                     e.target.classList.toggle('fit')
@@ -149,6 +155,7 @@ HTML = '''<!doctype html>
                             img.src = ''
                             vid.classList.add('enabled')
                         }}
+                        document.title = i.title
                         ID('overlay').classList.add('enabled')
                         ID('close').classList.add('enabled')
                         e.preventDefault()
@@ -160,7 +167,7 @@ HTML = '''<!doctype html>
     <body>
         <p class='nav'>
             <a id='up' href='{up}'>⭡ {parent} ⭡</a><br>
-            <a id='prev' href='{prev}'>⭠ prev</a> &nbsp; {name} &nbsp; <a id='next' href='{next}'>next ⭢</a>
+            <a id='prev' href='{prev}'>⭠ prev</a> &nbsp; <span id='name'>{name}</span> &nbsp; <a id='next' href='{next}'>next ⭢</a>
         </p>
         {links}
         <p></p>
