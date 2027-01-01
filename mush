@@ -24,9 +24,6 @@ except ImportError:
     # gnureadline import failed (pip install gnureadline to fix)
     import readline
 
-# TODO: Ctrl+C should cancel SSH session(s) if running, instead of whole REPL
-# TODO: `-n` option to limit concurrent session count
-
 PROMPT = '⫸ '
 DELIMITERS = ' \t\n;|&()<>`'  # characters that separate words for completion
 MAX_MATCHES = 100  # ask before displaying more completions than this
@@ -35,9 +32,9 @@ RE_HOST_SPLIT = re.compile(r'[ \t\n,;]+')
 RE_META_CMD = re.compile(r'^\s*%\s*(.*)')
 RE_IGNORE_PREFIX = re.compile(r'^\s*(?:\$\s+)?', re.M)
 RE_EXIT = re.compile(r'^\s*exit\s*(?:#.*)?$')
-RE_COMMAND_NEXT = re.compile(r'(?:^|[;|&(`])\s*$')
 RE_SPECIAL = re.compile(r'([\s\\\'"`$&|;()<>*?\[\]{}!#])')
 RE_SPECIAL_IN_QUOTES = re.compile(r'([\\"`$])')  # special inside double quotes
+RE_BACKTICK_ESCAPE = re.compile(r'\\[\\"`$]')  # unescaped an extra time inside backticks
 
 
 def run_ssh(host: str, cmd: str, q: Queue[tuple[int, str, CompletedProcess]]):
@@ -110,6 +107,8 @@ class Word:
     '''the word as typed, but with special characters in its last path component escaped'''
     quote: str = ''
     '''the quote left open at the end of the word, if any'''
+    is_command: bool = False
+    '''whether the word is where a command name belongs'''
 
 
 def escape(text: str, quote: str = '') -> str:
@@ -119,14 +118,16 @@ def escape(text: str, quote: str = '') -> str:
     return (RE_SPECIAL_IN_QUOTES if quote else RE_SPECIAL).sub(r'\\\1', text)
 
 
-def get_last_word(line: str) -> Word:
+def get_last_word(line: str) -> tuple[Word, list[tuple[str, int, Word]]]:
     '''Parse a line of shell to get the word at the end of it
 
     Quotes start over inside of `$(`, `(`, and backticks, so keep a stack of
     those which are still open, along with the word each one interrupted.
+
+    Returns (last word, [(opening token, its position, interrupted word), ...])
     '''
-    word = Word(0)
-    outer: list[tuple[str, int, Word]] = []  # [(opening token, its position, interrupted word), ...]
+    word = Word(0, is_command=True)
+    outer: list[tuple[str, int, Word]] = []
     i = 0
     while i < len(line):
         pos = i
@@ -148,17 +149,27 @@ def get_last_word(line: str) -> Word:
             else:
                 word.value += line[pos:i]
                 word.text += line[pos:i]
-        # start of a substitution or subshell
-        elif (token in ('$(', '`') and word.quote != "'") or (token == '(' and not word.quote):
+        # start of a substitution
+        elif token in ('$(', '`') and word.quote != "'":
             outer.append((token, pos, word))
-            word = Word(i)
+            word = Word(i, is_command=True)
+        # start of a subshell, but `a=(` is an array and `((` is arithmetic
+        elif token == '(' and not word.quote:
+            outer.append((token, pos, word))
+            word = Word(i, is_command=(pos == word.start and line[:pos][-1:] != '('))
         # start or end of a quote
         elif token in ('"', "'") and word.quote in ('', token):
             word.quote = '' if word.quote else token
             word.text += token
         # start of a new word
         elif not word.quote and token in DELIMITERS:
-            word = Word(i)
+            if token in ' \t':
+                # still waiting for a command if there is only space, or a `$ ` prompt, so far
+                is_command = word.is_command and line[word.start:pos] in ('', '$')
+            else:
+                # `>&` and `>|` are redirections
+                is_command = token in '\n;|&' and line[:pos][-1:] not in ('<', '>')
+            word = Word(i, is_command=is_command)
         # escaped character, or a lone backslash at the end, which is ignored
         elif token[0] == '\\' and word.quote != "'":
             if len(token) > 1:
@@ -172,23 +183,33 @@ def get_last_word(line: str) -> Word:
         # regular character
         else:
             word.value += token
-            word.text += escape(token, word.quote)
-    return word
+            # these are harmless in the middle of a word, so leave them as typed
+            is_harmless = token in '#!]}' and pos > word.start
+            word.text += token if is_harmless else escape(token, word.quote)
+    return word, outer
 
 
-def get_completions(before: str, word: Word, after: str = '') -> dict[str, str]:
-    '''Get possible completions of a word, based on the text before and after it
+def get_completions(line: str, start: int, end: int) -> dict[str, str]:
+    '''Get possible completions of `line[start:end]`, where `end` is the cursor
 
-    Returns {replacement for word: name to display}
+    `start` may be in the middle of a word, since readline also splits words at
+    escaped or quoted delimiters. Text before `start` can't be changed.
+
+    Returns {replacement for `line[start:end]`: name to display}
     '''
-    # close the quote when finished, unless the cursor is already at the closing quote
-    end = '' if word.quote and after.startswith(word.quote) else word.quote + ' '
+    word, outer = get_last_word(line[:end])
+    # finish with a space, closing the quote unless something after the cursor already does
+    suffix = word.quote + ' '
+    if word.quote:
+        last_word, still_open = get_last_word(line)
+        if line.startswith(word.quote, end) or not (last_word.quote or still_open):
+            suffix = ''
     # host(s) in a meta command, e.g. `% +host1 -host2`
-    if (before + word.text).lstrip().startswith('%'):
+    if line[:end].lstrip().startswith('%'):
         typed = word.value.lstrip('%+-')
         names = get_hosts(typed)
     # command name
-    elif '/' not in word.value and RE_COMMAND_NEXT.search(RE_IGNORE_PREFIX.sub('', before)):
+    elif word.is_command and '/' not in word.value:
         typed = word.value
         names = get_executables(typed)
     # path
@@ -197,10 +218,19 @@ def get_completions(before: str, word: Word, after: str = '') -> dict[str, str]:
         if dir.startswith('~') and not word.text.startswith('~'):
             dir = './' + dir  # the shell doesn't expand a quoted ~
         names = get_paths(dir + slash, typed)
-    return {
-        word.text + escape(name[len(typed):], word.quote) + end * (not name.endswith('/')): name
-        for name in names
-    }
+    backtick = next((pos for opening, pos, _ in outer if opening == '`'), None)
+    completions = {}
+    for name in names:
+        match = word.text + escape(name[len(typed):], word.quote) + suffix * (not name.endswith('/'))
+        # escape a name starting with ~ so that it isn't expanded to a home directory
+        if match.startswith('~') and '/' not in word.text and word.text == word.value:
+            match = '\\' + match
+        # extra escaping is needed inside backticks, so offer nothing instead of something wrong
+        if backtick is not None and ('`' in name or RE_BACKTICK_ESCAPE.search(line[backtick:word.start] + match)):
+            continue
+        if match.startswith(line[word.start:start]):
+            completions[match[start - word.start:]] = name
+    return completions
 
 
 _MATCHES: list[str] = []  # possible completions, in order
@@ -215,16 +245,10 @@ def completion(text: str, state: int) -> 'str | None':
     if there are no more items.
     '''
     if not state:
-        line = readline.get_line_buffer()
-        end = readline.get_endidx()
-        word = get_last_word(line[:end])
-        # readline also splits words at escaped or quoted delimiters, so text may be
-        # only the end of the word. If so, return only the ends of the completions.
-        typed_text = line[word.start:readline.get_begidx()]
         _NAMES.clear()
-        for match, name in get_completions(line[:word.start], word, line[end:]).items():
-            if match.startswith(typed_text):
-                _NAMES[match[len(typed_text):]] = name
+        _NAMES.update(get_completions(
+            readline.get_line_buffer(), readline.get_begidx(), readline.get_endidx()
+        ))
         _MATCHES[:] = _NAMES
     return _MATCHES[state] if state < len(_MATCHES) else None
 
