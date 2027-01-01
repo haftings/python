@@ -10,6 +10,7 @@ import re
 import shutil
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass
 from queue import Queue
 from shlex import split, quote
 from subprocess import run, CompletedProcess, DEVNULL, PIPE, STDOUT
@@ -25,10 +26,9 @@ except ImportError:
 
 # TODO: Ctrl+C should cancel SSH session(s) if running, instead of whole REPL
 # TODO: `-n` option to limit concurrent session count
-# TODO: complete inside quotes
 
 PROMPT = '⫸ '
-DELIMITERS = ' \t\n;|&(<>`'  # characters that separate words for completion
+DELIMITERS = ' \t\n;|&()<>`'  # characters that separate words for completion
 MAX_MATCHES = 100  # ask before displaying more completions than this
 
 RE_HOST_SPLIT = re.compile(r'[ \t\n,;]+')
@@ -36,9 +36,8 @@ RE_META_CMD = re.compile(r'^\s*%\s*(.*)')
 RE_IGNORE_PREFIX = re.compile(r'^\s*(?:\$\s+)?', re.M)
 RE_EXIT = re.compile(r'^\s*exit\s*(?:#.*)?$')
 RE_COMMAND_NEXT = re.compile(r'(?:^|[;|&(`])\s*$')
-RE_LAST_WORD = re.compile(r'(?:\\.|[^ \t\n;|&(<>`\\])*\\?$')
-RE_ESCAPED = re.compile(r'\\(.)')
 RE_SPECIAL = re.compile(r'([\s\\\'"`$&|;()<>*?\[\]{}!#])')
+RE_SPECIAL_IN_QUOTES = re.compile(r'([\\"`$])')  # special inside double quotes
 
 
 def run_ssh(host: str, cmd: str, q: Queue[tuple[int, str, CompletedProcess]]):
@@ -100,24 +99,108 @@ def get_hosts(prefix: str = '') -> list[str]:
     return sorted(hosts)
 
 
-def get_completions(before: str, word: str) -> dict[str, str]:
-    '''Get possible completions of a word, based on the text before it
+@dataclass
+class Word:
+    '''A possibly incomplete shell word'''
+    start: int
+    '''position in the line'''
+    value: str = ''
+    '''the word with its quotes and escapes removed'''
+    text: str = ''
+    '''the word as typed, but with special characters in its last path component escaped'''
+    quote: str = ''
+    '''the quote left open at the end of the word, if any'''
+
+
+def escape(text: str, quote: str = '') -> str:
+    '''Escape text for use in the shell, given the quote it is inside of (if any)'''
+    if quote == "'":
+        return text.replace("'", r"'\''")
+    return (RE_SPECIAL_IN_QUOTES if quote else RE_SPECIAL).sub(r'\\\1', text)
+
+
+def get_last_word(line: str) -> Word:
+    '''Parse a line of shell to get the word at the end of it
+
+    Quotes start over inside of `$(`, `(`, and backticks, so keep a stack of
+    those which are still open, along with the word each one interrupted.
+    '''
+    word = Word(0)
+    outer: list[tuple[str, int, Word]] = []  # [(opening token, its position, interrupted word), ...]
+    i = 0
+    while i < len(line):
+        pos = i
+        is_pair = word.quote != "'" and (line[i] == '\\' or line.startswith('$(', i))
+        token = line[i:i + 1 + is_pair]
+        i += len(token)
+        # end of a substitution or subshell
+        if token == '`' and any(opening == '`' for opening, _, _ in outer):
+            # the next backtick always ends it, even if something inside is still open
+            while outer[-1][0] != '`':
+                outer.pop()
+            _, pos, word = outer.pop()
+            word.value += line[pos:i]
+            word.text += line[pos:i]
+        elif token == ')' and not word.quote and outer and outer[-1][0] != '`':
+            opening, pos, word = outer.pop()
+            if opening == '(':
+                word = Word(i)
+            else:
+                word.value += line[pos:i]
+                word.text += line[pos:i]
+        # start of a substitution or subshell
+        elif (token in ('$(', '`') and word.quote != "'") or (token == '(' and not word.quote):
+            outer.append((token, pos, word))
+            word = Word(i)
+        # start or end of a quote
+        elif token in ('"', "'") and word.quote in ('', token):
+            word.quote = '' if word.quote else token
+            word.text += token
+        # start of a new word
+        elif not word.quote and token in DELIMITERS:
+            word = Word(i)
+        # escaped character, or a lone backslash at the end, which is ignored
+        elif token[0] == '\\' and word.quote != "'":
+            if len(token) > 1:
+                is_literal = word.quote and not RE_SPECIAL_IN_QUOTES.match(token[1])
+                word.value += token if is_literal else token[1]
+                word.text += token
+        # leave directories as typed
+        elif token == '/':
+            word.value += token
+            word.text = line[word.start:i]
+        # regular character
+        else:
+            word.value += token
+            word.text += escape(token, word.quote)
+    return word
+
+
+def get_completions(before: str, word: Word, after: str = '') -> dict[str, str]:
+    '''Get possible completions of a word, based on the text before and after it
 
     Returns {replacement for word: name to display}
     '''
+    # close the quote when finished, unless the cursor is already at the closing quote
+    end = '' if word.quote and after.startswith(word.quote) else word.quote + ' '
     # host(s) in a meta command, e.g. `% +host1 -host2`
-    if (before + word).lstrip().startswith('%'):
-        host = word.lstrip('%+-')
-        prefix = word[:len(word) - len(host)]
-        return {f'{prefix}{h} ': h for h in get_hosts(host)}
+    if (before + word.text).lstrip().startswith('%'):
+        typed = word.value.lstrip('%+-')
+        names = get_hosts(typed)
     # command name
-    if '/' not in word and RE_COMMAND_NEXT.search(RE_IGNORE_PREFIX.sub('', before)):
-        return {RE_SPECIAL.sub(r'\\\1', e) + ' ': e for e in get_executables(RE_ESCAPED.sub(r'\1', word))}
-    # path: leave the directory as typed, but escape the name being completed
-    dir, slash, name = word.rpartition('/')
-    dir += slash
-    paths = get_paths(RE_ESCAPED.sub(r'\1', dir), RE_ESCAPED.sub(r'\1', name))
-    return {dir + RE_SPECIAL.sub(r'\\\1', p) + ' ' * (not p.endswith('/')): p for p in paths}
+    elif '/' not in word.value and RE_COMMAND_NEXT.search(RE_IGNORE_PREFIX.sub('', before)):
+        typed = word.value
+        names = get_executables(typed)
+    # path
+    else:
+        dir, slash, typed = word.value.rpartition('/')
+        if dir.startswith('~') and not word.text.startswith('~'):
+            dir = './' + dir  # the shell doesn't expand a quoted ~
+        names = get_paths(dir + slash, typed)
+    return {
+        word.text + escape(name[len(typed):], word.quote) + end * (not name.endswith('/')): name
+        for name in names
+    }
 
 
 _MATCHES: list[str] = []  # possible completions, in order
@@ -132,15 +215,14 @@ def completion(text: str, state: int) -> 'str | None':
     if there are no more items.
     '''
     if not state:
-        line = readline.get_line_buffer()[:readline.get_endidx()]
-        last_word = RE_LAST_WORD.search(line)
-        assert last_word  # always matches, even if only '' at the end
-        start = last_word.start()
-        # readline also splits words at escaped delimiters, so text may be only
-        # the end of the word. If so, return only the ends of the completions.
-        typed_text = line[start:readline.get_begidx()]
+        line = readline.get_line_buffer()
+        end = readline.get_endidx()
+        word = get_last_word(line[:end])
+        # readline also splits words at escaped or quoted delimiters, so text may be
+        # only the end of the word. If so, return only the ends of the completions.
+        typed_text = line[word.start:readline.get_begidx()]
         _NAMES.clear()
-        for match, name in get_completions(line[:start], line[start:]).items():
+        for match, name in get_completions(line[:word.start], word, line[end:]).items():
             if match.startswith(typed_text):
                 _NAMES[match[len(typed_text):]] = name
         _MATCHES[:] = _NAMES
