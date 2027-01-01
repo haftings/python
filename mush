@@ -7,25 +7,37 @@ import atexit
 import os
 import random
 import re
-import readline
+import shutil
 import sys
 from queue import Queue
 from shlex import split, quote
 from subprocess import run, CompletedProcess, DEVNULL, PIPE, STDOUT
 from threading import Thread
 
+try:
+    # on Mac, use GNU readline instead of libedit
+    import gnureadline as readline  # type: ignore[reportMissingImports]
+except ImportError:
+    # this will be GNU readline on Linux, but could be libedit if the above
+    # gnureadline import failed (pip install gnureadline to fix)
+    import readline
+
 # TODO: Ctrl+C should cancel SSH session(s) if running, instead of whole REPL
 # TODO: `-n` option to limit concurrent session count
-# TODO: list last-world-only completions when there are multiple possibilities
+# TODO: complete inside quotes
+
+PROMPT = '⫸ '
+DELIMITERS = ' \t\n;|&(<>`'  # characters that separate words for completion
+MAX_MATCHES = 100  # ask before displaying more completions than this
 
 RE_HOST_SPLIT = re.compile(r'[ \t\n,;]+')
 RE_META_CMD = re.compile(r'^\s*%\s*(.*)')
 RE_IGNORE_PREFIX = re.compile(r'^\s*(?:\$\s+)?', re.M)
 RE_EXIT = re.compile(r'^\s*exit\s*(?:#.*)?$')
-RE_MOD_HOSTS = re.compile(r'^(\ *([+-])\ *)(.*)')
-RE_COMPLETION = re.compile(
-    r'^(.*?)(?:^|(?<=[\t\ \n\(\)\[\]\{\}\:\;\&]))([^\ ]*$)'
-)
+RE_COMMAND_NEXT = re.compile(r'(?:^|[;|&(`])\s*$')
+RE_LAST_WORD = re.compile(r'(?:\\.|[^ \t\n;|&(<>`\\])*\\?$')
+RE_ESCAPED = re.compile(r'\\(.)')
+RE_SPECIAL = re.compile(r'([\s\\\'"`$&|;()<>*?\[\]{}!#])')
 
 
 def run_ssh(host: str, cmd: str, q: Queue[tuple[int, str, CompletedProcess]]):
@@ -62,18 +74,17 @@ def get_executables(prefix: str = '') -> list[str]:
                         results.add(file)
                 except OSError:
                     pass
-    results = sorted(results)
-    return [results[0] + ' '] if len(results) == 1 else results
+    return sorted(results)
 
 
-def get_paths(prefix: str = '') -> list[str]:
-    '''List paths starting with prefix'''
-    dir, isdir, prefix = prefix.rpartition('/')
-    dir += isdir
+def get_paths(dir: str = '', prefix: str = '') -> list[str]:
+    '''List names in dir starting with prefix; directories end with "/"'''
+    dir = os.path.expanduser(dir) or '.'
     try:
         return sorted(
-            os.path.join(dir, file)
-            for file in os.listdir(dir) if file.startswith(prefix)
+            file + '/' * os.path.isdir(os.path.join(dir, file))
+            for file in os.listdir(dir)
+            if file.startswith(prefix) and file.isprintable()
         )
     except OSError:
         return []
@@ -81,7 +92,6 @@ def get_paths(prefix: str = '') -> list[str]:
 
 def get_hosts(prefix: str = '') -> list[str]:
     '''List hosts in the ~/.ssh/config'''
-    prefix = prefix[1:]
     hosts = {'localhost'} if 'localhost'.startswith(prefix) else set()
     try:
         with open(os.path.expanduser('~/.ssh/config')) as file:
@@ -95,36 +105,100 @@ def get_hosts(prefix: str = '') -> list[str]:
     return sorted(hosts)
 
 
-_COMPLETION__LIST = []
-def completion(text: str, state: int):
+def get_completions(before: str, word: str) -> dict[str, str]:
+    '''Get possible completions of a word, based on the text before it
+
+    Returns {replacement for word: name to display}
+    '''
+    # host(s) in a meta command, e.g. `% +host1 -host2`
+    if (before + word).lstrip().startswith('%'):
+        host = word.lstrip('%+-')
+        prefix = word[:len(word) - len(host)]
+        return {f'{prefix}{h} ': h for h in get_hosts(host)}
+    # command name
+    before = RE_IGNORE_PREFIX.sub('', before)
+    if '/' not in word and RE_COMMAND_NEXT.search(before):
+        return {
+            RE_SPECIAL.sub(r'\\\1', e) + ' ': e
+            for e in get_executables(RE_ESCAPED.sub(r'\1', word))
+        }
+    # path: leave the directory as typed, but escape the name being completed
+    dir, slash, name = word.rpartition('/')
+    dir += slash
+    paths = get_paths(RE_ESCAPED.sub(r'\1', dir), RE_ESCAPED.sub(r'\1', name))
+    return {
+        dir + RE_SPECIAL.sub(r'\\\1', p) + ' ' * (not p.endswith('/')): p
+        for p in paths
+    }
+
+
+_MATCHES: list[str] = []  # possible completions, in order
+_NAMES: dict[str, str] = {}  # {possible completion: name to display}
+def completion(text: str, state: int) -> 'str | None':
     '''Run readline completion
 
     `readline` calls this function with state 0, 1, 2, ... until it returns None
 
-    The first time it is called with a given text, it computes the list of
-    possible completions and stores it to _COMPLETION_LIST, then it return the
-    item with index state from that list, or None if there are no more items.
+    When state is 0, it computes the possible completions and stores them in
+    _MATCHES. It then returns the item with index state from that list, or None
+    if there are no more items.
     '''
-    if state:
-        if state < len(_COMPLETION__LIST):
-            return _COMPLETION__LIST[state]
-        return None
-    _COMPLETION__LIST.clear()
-    prefix = ''
-    completions = []
-    if r := RE_MOD_HOSTS.match(text):
-        prefix = r[1]
-        completions = get_hosts(r[3])
-    elif r := RE_COMPLETION.match(text):
-        prefix = r[1]
-        completions = get_executables(r[2]) + get_paths(r[2])
-    if len(completions) > 1:
-        _COMPLETION__LIST.extend(prefix + c for c in completions)
-    elif completions:
-        _COMPLETION__LIST.append(prefix + completions[0])
+    if not state:
+        line = readline.get_line_buffer()[:readline.get_endidx()]
+        start = RE_LAST_WORD.search(line).start()
+        # readline also splits words at escaped delimiters, so text may be only
+        # the end of the word. If so, return only the ends of the completions.
+        typed_text = line[start:readline.get_begidx()]
+        _NAMES.clear()
+        for match, name in get_completions(line[:start], line[start:]).items():
+            if match.startswith(typed_text):
+                _NAMES[match[len(typed_text):]] = name
+        _MATCHES[:] = _NAMES
+    return _MATCHES[state] if state < len(_MATCHES) else None
+
+
+def confirm_display(count: int) -> bool:
+    '''Ask whether to display a large number of completions'''
+    sys.stdout.write(f'Display all {count} possibilities? (y or n)')
+    sys.stdout.flush()
+    try:
+        while key := os.read(sys.stdin.fileno(), 1):
+            if key in b'yY ':
+                return True
+            if key in b'nN\x7f\x08\x03':
+                return False
+    except KeyboardInterrupt:
+        pass
+    return False
+
+
+def display_matches(substitution: str, matches: list[str], longest: int):
+    '''Display possible completions in columns for GNU readline
+
+    libedit auto-displays with whole paths only instead
+
+    - `substitution` = common prefix of all matches
+    - `matches` = possible completions, not including `substitution`
+    - `longest` = length of longest match
+    '''
+    sys.stdout.write('\n')
+    if len(matches) <= MAX_MATCHES or confirm_display(len(matches)):
+        names = [_NAMES.get(m, m) for m in matches]
+        width = max(len(n) for n in names) + 2
+        cols = max(1, shutil.get_terminal_size().columns // width)
+        rows = -(-len(names) // cols)
+        if len(matches) > MAX_MATCHES:
+            sys.stdout.write('\n')
+        for i in range(rows):
+            row = ''.join(n.ljust(width) for n in names[i::rows])
+            sys.stdout.write(row.rstrip() + '\n')
     else:
-        return None
-    return _COMPLETION__LIST[0]
+        sys.stdout.write('\n')
+    # readline doesn't know the line has moved, so redraw it
+    line = readline.get_line_buffer()
+    after_cursor = len(line) - readline.get_endidx()
+    sys.stdout.write(PROMPT + line + '\b' * after_cursor)
+    sys.stdout.flush()
 
 
 def get_readline_backend() -> str:
@@ -138,18 +212,19 @@ def get_readline_backend() -> str:
 
 def setup_readline():
     '''Set up the readline module (call this only once!)'''
-    if os.path.isfile(path := os.path.expanduser('~/.inputrc')):
-        readline.read_init_file(path)
-    if os.path.isfile(path := os.path.expanduser('~/.mush_history')):
+    is_libedit = get_readline_backend() == 'libedit'
+    # libedit can't read GNU readline's history, so keep them separate
+    path = os.path.expanduser('~/.mush_history' + '_libedit' * is_libedit)
+    if os.path.isfile(path):
         readline.read_history_file(path)
     atexit.register(readline.write_history_file, path)
     readline.set_completer(completion)
-    readline.set_completer_delims(' \t\n')
-    if get_readline_backend() == 'libedit':
+    readline.set_completer_delims(DELIMITERS)
+    readline.set_completion_display_matches_hook(display_matches)
+    if is_libedit:
         readline.parse_and_bind('bind ^I rl_complete')
     else:
         readline.parse_and_bind('tab: complete')
-    
 
 
 def format(host: str, code: int, text: str) -> str:
@@ -184,7 +259,7 @@ def main():
     # repl loop
     q: Queue[tuple[int, str, CompletedProcess]] = Queue()
     while True:
-        cmd = input('⫸ ')
+        cmd = input(PROMPT)
         # meta commands
         if r := RE_META_CMD.match(cmd):
             # add or remove host(s)
