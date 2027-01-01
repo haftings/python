@@ -9,6 +9,7 @@ import random
 import re
 import shutil
 import sys
+from collections.abc import Sequence
 from queue import Queue
 from shlex import split, quote
 from subprocess import run, CompletedProcess, DEVNULL, PIPE, STDOUT
@@ -145,7 +146,9 @@ def completion(text: str, state: int) -> 'str | None':
     '''
     if not state:
         line = readline.get_line_buffer()[:readline.get_endidx()]
-        start = RE_LAST_WORD.search(line).start()
+        last_word = RE_LAST_WORD.search(line)
+        assert last_word  # always matches, even if only '' at the end
+        start = last_word.start()
         # readline also splits words at escaped delimiters, so text may be only
         # the end of the word. If so, return only the ends of the completions.
         typed_text = line[start:readline.get_begidx()]
@@ -172,7 +175,7 @@ def confirm_display(count: int) -> bool:
     return False
 
 
-def display_matches(substitution: str, matches: list[str], longest: int):
+def display_matches(substitution: str, matches: Sequence[str], longest: int):
     '''Display possible completions in columns for GNU readline
 
     libedit auto-displays with whole paths only instead
