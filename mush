@@ -44,19 +44,14 @@ RE_SPECIAL = re.compile(r'([\s\\\'"`$&|;()<>*?\[\]{}!#])')
 def run_ssh(host: str, cmd: str, q: Queue[tuple[int, str, CompletedProcess]]):
     '''Run bash script putting returncode and output in queue'''
     id = random.randrange(2 ** 128)
-    t = Thread(target=_run_ssh, args=(id, host, cmd, q), daemon=True)
-    t.start()
+    Thread(target=_run_ssh, args=(id, host, cmd, q), daemon=True).start()
     return id
 
 
-def _run_ssh(
-    id: int, host: str, cmd: str, q: Queue[tuple[int, str, CompletedProcess]]
-):
+def _run_ssh(id: int, host: str, cmd: str, q: Queue[tuple[int, str, CompletedProcess]]):
     '''helper'''
     q.put((id, host, run(
-        ['ssh', host, '--', cmd],
-        stdout=PIPE, stderr=STDOUT, stdin=DEVNULL,
-        text=True, errors='replace', bufsize=1
+        ['ssh', host, '--', cmd], stdout=PIPE, stderr=STDOUT, stdin=DEVNULL, text=True, errors='replace', bufsize=1
     )))
 
 
@@ -84,8 +79,7 @@ def get_paths(dir: str = '', prefix: str = '') -> list[str]:
     try:
         return sorted(
             file + '/' * os.path.isdir(os.path.join(dir, file))
-            for file in os.listdir(dir)
-            if file.startswith(prefix) and file.isprintable()
+            for file in os.listdir(dir) if file.startswith(prefix) and file.isprintable()
         )
     except OSError:
         return []
@@ -117,20 +111,13 @@ def get_completions(before: str, word: str) -> dict[str, str]:
         prefix = word[:len(word) - len(host)]
         return {f'{prefix}{h} ': h for h in get_hosts(host)}
     # command name
-    before = RE_IGNORE_PREFIX.sub('', before)
-    if '/' not in word and RE_COMMAND_NEXT.search(before):
-        return {
-            RE_SPECIAL.sub(r'\\\1', e) + ' ': e
-            for e in get_executables(RE_ESCAPED.sub(r'\1', word))
-        }
+    if '/' not in word and RE_COMMAND_NEXT.search(RE_IGNORE_PREFIX.sub('', before)):
+        return {RE_SPECIAL.sub(r'\\\1', e) + ' ': e for e in get_executables(RE_ESCAPED.sub(r'\1', word))}
     # path: leave the directory as typed, but escape the name being completed
     dir, slash, name = word.rpartition('/')
     dir += slash
     paths = get_paths(RE_ESCAPED.sub(r'\1', dir), RE_ESCAPED.sub(r'\1', name))
-    return {
-        dir + RE_SPECIAL.sub(r'\\\1', p) + ' ' * (not p.endswith('/')): p
-        for p in paths
-    }
+    return {dir + RE_SPECIAL.sub(r'\\\1', p) + ' ' * (not p.endswith('/')): p for p in paths}
 
 
 _MATCHES: list[str] = []  # possible completions, in order
@@ -193,8 +180,7 @@ def display_matches(substitution: str, matches: Sequence[str], longest: int):
         if len(matches) > MAX_MATCHES:
             sys.stdout.write('\n')
         for i in range(rows):
-            row = ''.join(n.ljust(width) for n in names[i::rows])
-            sys.stdout.write(row.rstrip() + '\n')
+            sys.stdout.write(''.join(n.ljust(width) for n in names[i::rows]).rstrip() + '\n')
     else:
         sys.stdout.write('\n')
     # readline doesn't know the line has moved, so redraw it
@@ -224,33 +210,22 @@ def setup_readline():
     readline.set_completer(completion)
     readline.set_completer_delims(DELIMITERS)
     readline.set_completion_display_matches_hook(display_matches)
-    if is_libedit:
-        readline.parse_and_bind('bind ^I rl_complete')
-    else:
-        readline.parse_and_bind('tab: complete')
+    readline.parse_and_bind('bind ^I rl_complete' if is_libedit else 'tab: complete')
 
 
 def format(host: str, code: int, text: str) -> str:
     '''Format response text for output'''
     if code:
-        msg = f'\033[31;1m⪡ {host}\033[22m ({code})\033[39m'
-        return msg + f'\n\033[2m{text}\033[22m'
-    msg = f'\033[34;1m⪡ {host}\033[22m ({code})\033[39m'
-    return msg + f'\n\033[2m{text}\033[22m'
+        return f'\033[31;1m⪡ {host}\033[22m ({code})\033[39m\n\033[2m{text}\033[22m'
+    return f'\033[34;1m⪡ {host}\033[22m ({code})\033[39m\n\033[2m{text}\033[22m'
 
 
 def main():
     '''run script'''
     # parse arguments
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument(
-        'host', nargs='+',
-        help='host(s) to connect to'
-    )
-    p.add_argument(
-        '-m', '--merge', action='store_true',
-        help='merge together identical output'
-    )
+    p.add_argument('host', nargs='+', help='host(s) to connect to')
+    p.add_argument('-m', '--merge', action='store_true', help='merge together identical output')
     a = p.parse_args()
     # store positions of hosts for use later
     hosts_ref: dict[str, int] = {}
@@ -324,9 +299,7 @@ def main():
             for host in hosts_ref:
                 code, text = host2response[host]
                 if response_hosts := response2hosts.get((code, text)):
-                    hosts_str = ', '.join(sorted(
-                        response_hosts, key=(lambda h: hosts_ref[h])
-                    ))
+                    hosts_str = ', '.join(sorted(response_hosts, key=(lambda h: hosts_ref[h])))
                     sys.stdout.write(format(hosts_str, code, text) + '\n')
                     del response2hosts[(code, text)]
 
